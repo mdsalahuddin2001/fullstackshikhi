@@ -21,7 +21,9 @@ export type CustomerGender = (typeof CUSTOMER_GENDERS)[number];
  * A person a brand talks to on a connected channel. Identity is the platform-scoped id Meta gives
  * us — the same value stored as `Conversation.participantId` (Messenger PSID / IG Direct IGSID) and
  * `Comment.authorId` — so inbox and (later) comments can share one CRM record. Uniquely keyed by
- * (platform, pageId, externalId).
+ * (companyId, brandId, platform, pageId, externalId): a brand is a client of its own, so a page
+ * moved to another brand starts fresh records, like its threads. Read through
+ * `Conversation.customerId`, never by identity alone.
  *
  * Note: on Instagram the id is consistent across DMs and comments (same IGSID); on Facebook the
  * messaging PSID and a feed comment's author id are different scoped ids for the same person and are
@@ -31,6 +33,8 @@ export type CustomerGender = (typeof CUSTOMER_GENDERS)[number];
 export interface ICustomer extends Document {
   // Denormalized from the conversation/brand so customer queries can be tenant-scoped directly.
   companyId: Types.ObjectId;
+  // The brand the record belongs to: one record per brand, page and person.
+  brandId: Types.ObjectId;
   platform: ChannelPlatform;
   // Our account id on the platform: the Facebook Page id or the Instagram Business account id.
   pageId: string;
@@ -46,7 +50,9 @@ export interface ICustomer extends Document {
 }
 
 const customerSchema = new Schema<ICustomer>({
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed alone: the unique {companyId, brandId, platform, pageId, externalId} leads with it.
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
   platform: { type: String, enum: [...CHANNEL_PLATFORMS], required: true },
   pageId: { type: String, required: true },
   externalId: { type: String, required: true },
@@ -60,8 +66,13 @@ const customerSchema = new Schema<ICustomer>({
 
 customerSchema.add(baseSchema);
 
-// One CRM record per (page, person). Find-or-create keys off this triple.
-customerSchema.index({ platform: 1, pageId: 1, externalId: 1 }, { unique: true });
+// One CRM record per (company, brand, page, person). Find-or-create keys off it: a page connected
+// under another brand (or company) gets its own records. Dev databases built before this need the
+// old unique `{companyId, platform, pageId, externalId}` dropped.
+customerSchema.index(
+  { companyId: 1, brandId: 1, platform: 1, pageId: 1, externalId: 1 },
+  { unique: true }
+);
 
 export const CustomerModel: Model<ICustomer> = mongoose.model<ICustomer>(
   'Customer',
@@ -121,15 +132,28 @@ export type AttachmentStatus = (typeof ATTACHMENT_STATUSES)[number];
  * reports the real outcome minutes later on the `statuses` webhook. A template we are not eligible to
  * send (billing unconfigured, error 131042) is accepted, given a wamid, and then quietly dropped.
  *
- * Only `sent` and `failed` are ever written today. `delivered` and `read` are declared so that
- * handling those two webhook cases later is a code change and not a schema migration — they would
- * triple the writes per outbound message to power read receipts nobody has asked for.
+ * `sending` is the row an agent's send writes **before** the platform call (`beginOutgoingSend`):
+ * it is the recovery record. The platform may accept the message and our finish step may then fail,
+ * and on WhatsApp nothing echoes an API send, so without a row written first the reply would reach
+ * the customer and never the inbox. The same row, keyed by the client's idempotency
+ * key, is what a retry finds instead of sending again. A `sending` row is not a reply yet: the
+ * SLA clock, handler figures and the messages-sent count all leave it out.
+ *
+ * Only `sending`, `sent` and `failed` are ever written today. `delivered` and `read` are declared so
+ * that handling those two webhook cases later is a code change and not a schema migration — they
+ * would triple the writes per outbound message to power read receipts nobody has asked for.
  *
  * Absent means unknown, which covers every row written before this field existed and every inbound
  * message (a customer's own message has no delivery state of ours to track). The UI renders absence
  * exactly like `sent`.
  */
-export const MESSAGE_DELIVERY_STATUSES = ['sent', 'delivered', 'read', 'failed'] as const;
+export const MESSAGE_DELIVERY_STATUSES = [
+  'sending',
+  'sent',
+  'delivered',
+  'read',
+  'failed',
+] as const;
 export type MessageDeliveryStatus = (typeof MESSAGE_DELIVERY_STATUSES)[number];
 
 /**
@@ -219,10 +243,10 @@ export interface IMessageReaction {
  * always; utility/authentication outside an open window), we control every one of them, and Cloud API
  * never echoes our own sends back over the webhook — so this row is the only record that the send
  * happened at all. Reconciled against Meta's monthly billing export, which joins on the `mid` (the
- * wamid) already stored alongside. Ref: docs/whatsapp-integration.md §10.5.
+ * wamid) already stored alongside. See docs/whatsapp-integration.md.
  *
  * The recipient's country — the other half of Meta's rate card — is deliberately NOT stored. Deriving
- * it would mean parsing a calling code out of `wa_id`, which §11.1 forbids because `wa_id` is an
+ * it would mean parsing a calling code out of `wa_id`, which docs/whatsapp-integration.md forbids because `wa_id` is an
  * opaque business-scoped id in some regions. Meta's export carries the country; the wamid joins to it.
  */
 export interface IMessageTemplate {
@@ -254,6 +278,9 @@ export interface IConversation extends Document {
   participantId: string;
   participantName: string;
   participantAvatarUrl?: string;
+  // Our copy of the profile picture (`customers/…`), the durable handle `participantAvatarUrl` is
+  // derived from. Absent when it couldn't be copied: the URL is then Meta's own.
+  participantAvatarKey?: string;
   // The shared CRM record for this person (mobile/email/address/gender). Linked lazily the first
   // time an agent saves customer info; absent on threads never edited.
   customerId?: Types.ObjectId;
@@ -279,6 +306,11 @@ export interface IConversation extends Document {
   // and so reads as untagged — the tag describes what this thread is about *now*, not ever.
   // `ref` so read paths can `.populate('tags', 'name')`; empty when the latest session has none.
   tags: Types.ObjectId[];
+  // When the customer first wrote in this thread: the earliest clock start (`firstCustomerMessageAt`)
+  // of its sessions, kept by the SLA sync with `$min` (`stampFirstSeen`, session/sla.ts). The
+  // Overview tells new customers from returning ones by it, without reading their earlier sessions.
+  // Absent until the customer writes.
+  firstSeenAt?: Date;
 }
 
 /** One message within a conversation. `mid` is Facebook's message id, used for idempotency. */
@@ -304,6 +336,10 @@ export interface IMessage extends Document {
   direction: MessageDirection;
   // Facebook message id (mid). Unique+sparse so a re-delivered webhook or our own echo folds in.
   mid?: string;
+  // The sender's idempotency key for a send from our platform, unique within the conversation: a
+  // retry with the same key finds this row instead of sending the customer a second copy. Absent on
+  // inbound messages, echoes of replies typed in Meta's own inbox, and rows from before it existed.
+  clientKey?: string;
   // PSID for incoming, pageId for outgoing.
   senderId: string;
   // The agent (User) who sent an outgoing reply from our platform, when applicable.
@@ -336,14 +372,17 @@ const assigneeSchema = new Schema<ISessionAssignee>(
 );
 
 const conversationSchema = new Schema<IConversation>({
-  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true, index: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed alone: every conversation read leads with brandId (compound indexes
+  // below) or is by _id.
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
   platform: { type: String, enum: [...CHANNEL_PLATFORMS], required: true },
   pageId: { type: String, required: true },
   participantId: { type: String, required: true },
   participantName: { type: String, default: '' },
   participantAvatarUrl: { type: String },
-  customerId: { type: Schema.Types.ObjectId, ref: 'Customer', index: true },
+  participantAvatarKey: { type: String },
+  customerId: { type: Schema.Types.ObjectId, ref: 'Customer' },
   lastMessageText: { type: String, default: '' },
   // No standalone index: every read of this field is brand-scoped and served by the compound
   // {brandId, lastMessageAt, _id} below. On its own it only cost a write on each new message.
@@ -360,18 +399,21 @@ const conversationSchema = new Schema<IConversation>({
     type: [{ type: Schema.Types.ObjectId, ref: 'BrandTag' }],
     default: [],
   },
+  firstSeenAt: { type: Date },
 });
 
 conversationSchema.add(baseSchema);
 
-// One thread per (page, customer). Upserts key off this pair.
-conversationSchema.index({ pageId: 1, participantId: 1 }, { unique: true });
+// One thread per (brand, page, customer). Upserts key off this triple. The brand is part of the
+// identity on purpose: a page disconnected and connected under another brand must start fresh
+// threads, not re-point the old ones (and their history) to the new tenant.
+conversationSchema.index({ brandId: 1, pageId: 1, participantId: 1 }, { unique: true });
 // Thread list ordering: newest activity first, per brand.
 conversationSchema.index({ brandId: 1, lastMessageAt: -1, _id: -1 });
 // "Assigned to me / my department" filter, newest activity first. The trailing lastMessageAt lets
 // Mongo satisfy the default `-lastMessageAt` sort straight from the index (a SORT_MERGE across the
 // $in of {my user id, my department id}) instead of a blocking in-memory sort. Partial so only
-// assigned threads are indexed — mirrors the session collection's assignee index.
+// assigned threads are indexed — mirrors the comment list's assignee index.
 conversationSchema.index(
   { brandId: 1, 'assignee.id': 1, lastMessageAt: -1, _id: -1 },
   { partialFilterExpression: { 'assignee.id': { $exists: true } } }
@@ -388,6 +430,13 @@ conversationSchema.index({ brandId: 1, sentiment: 1, lastMessageAt: -1, _id: -1 
 // The tag filter, same {brandId, field, sort} shape — a multikey index over the denormalized tag ids.
 // Mirrors the comment collection's {brandId, tags, lastActivityAt}.
 conversationSchema.index({ brandId: 1, tags: 1, lastMessageAt: -1, _id: -1 });
+// Overview new customers: conversations first seen in a range, per platform (`CUSTOMERS_BY_FIRST_SEEN`
+// in overview/indexes.ts, hinted; reads always bound `platform`). Partial: only threads the customer
+// wrote in.
+conversationSchema.index(
+  { brandId: 1, platform: 1, firstSeenAt: 1 },
+  { partialFilterExpression: { firstSeenAt: { $exists: true } } }
+);
 
 const attachmentSchema = new Schema<IMessageAttachment>(
   {
@@ -437,12 +486,15 @@ const messageFailureSchema = new Schema<IMessageFailure>(
 );
 
 const messageSchema = new Schema<IMessage>({
-  conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true, index: true },
-  sessionId: { type: Schema.Types.ObjectId, ref: 'Session', index: true },
-  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true, index: true },
+  // Not indexed alone: messages are read by session ({sessionId, sentAt}), by `mid`, by
+  // send key ({conversationId, clientKey}) or through the hinted Overview indexes.
+  conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true },
+  sessionId: { type: Schema.Types.ObjectId, ref: 'Session' },
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
   platform: { type: String, enum: [...CHANNEL_PLATFORMS], required: true },
   direction: { type: String, enum: [...MESSAGE_DIRECTIONS], required: true },
   mid: { type: String },
+  clientKey: { type: String },
   senderId: { type: String, required: true },
   senderUserId: { type: Schema.Types.ObjectId, ref: 'User' },
   senderName: { type: String },
@@ -465,8 +517,6 @@ const messageSchema = new Schema<IMessage>({
 
 messageSchema.add(baseSchema);
 
-// Chronological read within a thread.
-messageSchema.index({ conversationId: 1, sentAt: 1 });
 // Chronological read within a single session (powers the grouped inbox view).
 messageSchema.index({ sessionId: 1, sentAt: 1 });
 // Overview peak hours: a brand's inbound messages in a date range. Partial (inbound only), so
@@ -484,6 +534,15 @@ messageSchema.index(
   { partialFilterExpression: { direction: 'outgoing' } }
 );
 messageSchema.index({ mid: 1 }, { unique: true, sparse: true });
+// One send per idempotency key within a conversation: the write guard a retried send relies on.
+// Partial, so the rows without a key never collide on a missing value.
+messageSchema.index(
+  { conversationId: 1, clientKey: 1 },
+  { unique: true, partialFilterExpression: { clientKey: { $exists: true } } }
+);
+// The sweep for sends stuck in `sending` (send-finish.ts). Partial: only in-flight rows enter it,
+// so it stays a handful of entries however many messages there are.
+messageSchema.index({ sentAt: 1 }, { partialFilterExpression: { deliveryStatus: 'sending' } });
 
 export const ConversationModel: Model<IConversation> = mongoose.model<IConversation>(
   'Conversation',
@@ -536,7 +595,7 @@ export type SessionType = (typeof SESSION_TYPES)[number];
 /**
  * One status change, appended to a session's `statusLog` (comment roots will share it). The log is
  * the resolution clock's input — hold, resolved and unresolved stretches aren't charged — and the
- * hold log supervisors read (docs/resolution-time-rules.md, R5 and R6). An entry lasts until the
+ * hold log supervisors read (see docs/resolution-time-rules.md). An entry lasts until the
  * next one.
  */
 export const STATUS_CHANGE_CAUSES = ['agent', 'reply', 'customer'] as const;
@@ -610,7 +669,7 @@ export interface AssignmentActor {
 /**
  * An assignee as the assignment log keeps it. A query manager's entry also stamps their team and
  * department at that moment, so handler performance credits the team they were in then, not the one
- * they're in now (docs/handler-performance-rules.md, H14). Absent on pools and on older entries.
+ * they're in now (see docs/handler-performance-rules.md). Absent on pools and on older entries.
  */
 export interface IAssignmentLogAssignee extends ISessionAssignee {
   teamId?: Types.ObjectId;
@@ -703,7 +762,7 @@ export interface ISlaClock {
 /**
  * The resolution clock of a session (or comment thread). It charges the business time from the first
  * customer message (the root comment) to wrap-up, customer wait included
- * (docs/resolution-time-rules.md, R1). Recomputed on every message (comment) and status change.
+ * (see docs/resolution-time-rules.md). Recomputed on every message (comment) and status change.
  *
  * `atRiskAt` / `dueAt` are the moments the charged time reaches 80% / 100% of the target: the actual
  * moment once crossed, projected while the clock runs, null if a stopped clock never reached it. So
@@ -737,7 +796,7 @@ export interface ISlaState {
   // start; null while unanswered. Stored so Overview's first response time is a database sum rather
   // than a business-hours walk per item. Missing on items not recomputed since it was added (backfill).
   firstResponseMs?: number | null;
-  // Business time the resolution clock charged up to the resolve (R1), whether or not the brand has a
+  // Business time the resolution clock charged up to the resolve, whether or not the brand has a
   // resolution target; null until resolved, or when a legacy stop time is unknown. Missing on items not
   // recomputed since it was added (backfill).
   resolutionMs?: number | null;
@@ -926,14 +985,14 @@ const sessionSlaSchema = new Schema<ISessionSlaState>(
 );
 
 const sessionSchema = new Schema<ISession>({
+  // Not indexed alone: the compound indexes below lead with each of these.
   conversationId: {
     type: Schema.Types.ObjectId,
     ref: 'Conversation',
     required: true,
-    index: true,
   },
-  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true, index: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
   platform: { type: String, enum: [...CHANNEL_PLATFORMS], required: true },
   status: { type: String, enum: [...SESSION_STATUSES], default: 'pending' },
   sentiment: { type: String, enum: [...SESSION_SENTIMENTS], default: 'NEUTRAL' },
@@ -949,7 +1008,7 @@ const sessionSchema = new Schema<ISession>({
   statusChangedBy: { type: Schema.Types.ObjectId, ref: 'User' },
   statusChangedAt: { type: Date },
   // Left out of reads unless selected: it grows with every change, and who held what (and why) is
-  // for supervisors (R6), not every session read and socket update.
+  // for supervisors, not every session read and socket update.
   statusLog: { type: [statusChangeSchema], default: [], select: false },
   assignmentLog: { type: [assignmentChangeSchema], default: [], select: false },
   wrapUpLog: { type: [wrapUpChangeSchema], default: [], select: false },
@@ -982,12 +1041,13 @@ const sessionSchema = new Schema<ISession>({
 
 sessionSchema.add(baseSchema);
 
+// One session per episode: two near-simultaneous first messages race `assignMessageToSession`'s
+// read-then-create, and only one of them may open the episode (the other joins it on 11000).
+sessionSchema.index({ conversationId: 1, sequence: 1 }, { unique: true });
 // Order sessions within a conversation, and cursor-page ties deterministically by id.
 sessionSchema.index({ conversationId: 1, startedAt: 1, _id: 1 });
 // Cursor-paginated session list, newest activity first within one conversation.
 sessionSchema.index({ conversationId: 1, lastActivityAt: -1, _id: -1 });
-// Session list ordering: newest activity first, per brand.
-sessionSchema.index({ brandId: 1, lastActivityAt: -1, _id: -1 });
 // Overview counts: a brand's sessions by status, and resolved ones by resolution date (SLA breaches).
 // `platform` last, so per-platform counts are answered from the index alone.
 sessionSchema.index({ brandId: 1, status: 1, resolvedAt: 1, platform: 1 });
@@ -1004,28 +1064,21 @@ sessionSchema.index(
 );
 // Overview engagement: a brand's sessions by when the customer first wrote (inbound, response rate).
 sessionSchema.index({ brandId: 1, firstCustomerMessageAt: 1 });
-// A customer's sessions by when they first wrote: Overview's new vs returning looks up each
-// customer's earlier or first session (overview/customers.ts).
-sessionSchema.index({ conversationId: 1, firstCustomerMessageAt: 1 });
 // Overview SLA compliance: what was decided in a range, one index per way a target is decided.
 for (const field of SLA_DECISION_FIELDS) sessionSchema.index(...slaDecisionIndex(field));
-// Filter a brand's sessions by assignee (e.g. "assigned to me / my department"), newest first.
-// Partial so only assigned sessions are indexed — most sessions are unassigned. Works for both
-// assignee kinds since the query matches on the (globally unique) assignee id.
-sessionSchema.index(
-  { brandId: 1, 'assignee.id': 1, lastActivityAt: -1, _id: -1 },
-  { partialFilterExpression: { 'assignee.id': { $exists: true } } }
-);
-// Find every session carrying a given brand tag. Nothing queries this yet — it existed for the rename
-// fan-out, which is gone, and the inbox can't filter by tag because it lists conversations rather than
-// sessions (see docs/tag-system.md §5). Kept for that filter when it lands; drop it in the pre-prod
-// index sweep if it hasn't. Multikey, so untagged sessions take one null key each.
-sessionSchema.index({ brandId: 1, tags: 1 });
+// Work held by, or pooled on, one assignee: releasing a deactivated user's open work
+// (`user/status.ts`) and the department-delete check (`department/service.ts`). Partial, so only
+// assigned sessions are indexed; the assignee id is globally unique, so no tenant field leads.
+export const ASSIGNED_SESSIONS = { 'assignee.id': 1 } as const;
+sessionSchema.index(ASSIGNED_SESSIONS, {
+  partialFilterExpression: { 'assignee.id': { $exists: true } },
+});
 
 const sessionNoteSchema = new Schema<ISessionNote>({
-  sessionId: { type: Schema.Types.ObjectId, ref: 'Session', required: true, index: true },
-  conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true, index: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed alone: notes are read per session, through {sessionId, createdAt} below.
+  sessionId: { type: Schema.Types.ObjectId, ref: 'Session', required: true },
+  conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true },
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
   authorId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   authorName: { type: String, default: '' },
   text: { type: String, required: true },
@@ -1064,7 +1117,7 @@ erDiagram
     Conversation {
         ObjectId _id PK
         ObjectId brandId FK
-        string pageId "unique with participantId"
+        string pageId "unique with brandId, participantId"
         string participantId "PSID, IGSID or wa_id"
         ObjectId customerId FK
         string status "copy of latest session"
@@ -1093,6 +1146,7 @@ erDiagram
         array attachments "embedded"
         array reactions "embedded"
         string deliveryStatus "outgoing only"
+        string clientKey "unique per conversation, sends from our app"
     }
     SessionNote {
         ObjectId _id PK
@@ -1102,7 +1156,8 @@ erDiagram
     }
     Customer {
         ObjectId _id PK
-        string platform "unique with pageId, externalId"
+        ObjectId brandId FK "unique with companyId, platform, pageId, externalId"
+        string platform
         string pageId
         string externalId "= participantId"
         string mobile
@@ -1114,7 +1169,7 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    subgraph conv["Conversation (pageId + participantId)"]
+    subgraph conv["Conversation (brandId + pageId + participantId)"]
         direction LR
         subgraph s1["Session #1 · resolved"]
             m1(["in: Hi, order late"]) --> m2(["out: Checking…"]) --> m3(["out: Delivered today"])
@@ -1128,7 +1183,7 @@ flowchart LR
     cust[(Customer CRM)] -.customerId.-> conv
 ```
 
-- A **Conversation** is the whole DM thread with one person on one channel. There is exactly one, thanks to the unique `{pageId, participantId}` index.
+- A **Conversation** is the whole DM thread with one person on one channel. There is exactly one per brand, thanks to the unique `{brandId, pageId, participantId}` index. The brand is part of the identity since `6635ac6`: a page disconnected and connected under another brand starts **fresh** threads instead of handing the old history to the new tenant.
 - A **Session** is one **support episode** (one query) inside it. A customer message after the session is `resolved` opens a new session with the next `sequence`.
 - Every **Message** points at both its conversation and its session, so a thread can be read either way.
 - **Notes** live in their own collection, so they can never be sent to the customer by accident.
@@ -1144,6 +1199,8 @@ flowchart LR
 ```
 
 Identity is **the platform's scoped id**, not an email or phone number. On Instagram the same IGSID appears in DMs and comments. On Facebook the Messenger PSID and the commenter id are different ids for the same person, so they can end up as two Customer records. `Conversation.customerId` is filled in only the first time an agent saves CRM details.
+
+Since `6635ac6` a Customer belongs to **one brand**: the key is `{companyId, brandId, platform, pageId, externalId}`. The same person writing to two brands of a company has two records, because each brand is a separate client of the company. Customers are read through `Conversation.customerId`, never by identity alone.
 
 ## Conversation
 
@@ -1182,9 +1239,12 @@ The inbox list filters and sorts on `brandId` + one of `status`, `sentiment`, `p
   "sentiment": "NEGATIVE",
   "assignee": { "kind": "team", "id": "670000000000000000000041", "name": "Day shift" },
   "mirrorVersion": 8,
-  "tags": ["670000000000000000000301"]
+  "tags": ["670000000000000000000301"],
+  "firstSeenAt": "2026-09-14T08:02:00.000Z"
 }
 ```
+
+`firstSeenAt` is the earliest clock start of the thread's sessions. The SLA sync keeps it with `$min`, so it can only move earlier. Overview counts **new customers** with the partial index `{brandId, platform, firstSeenAt}`, without reading anyone's earlier sessions. It replaced the old `sessions {conversationId, firstCustomerMessageAt}` lookup.
 
 ## Message
 
@@ -1209,6 +1269,7 @@ Many fields have **no default on purpose**. An absent value means "not applicabl
 | `system` | an ordinary message (not a platform notice) |
 | `isAutomatic` | sent by a person |
 | `deliveryStatus` | incoming, or written before tracking existed (shown like `sent`) |
+| `clientKey` | inbound, an echo of a reply typed in Meta's own inbox, or written before keys existed |
 | `attachments[].status` | arrived with a URL, nothing to fetch |
 | `template` | not a WhatsApp template send |
 
@@ -1216,7 +1277,9 @@ Many fields have **no default on purpose**. An absent value means "not applicabl
 stateDiagram-v2
     direction LR
     state "Outbound delivery" as d {
-        [*] --> sent: send API accepted (2xx)
+        [*] --> sending: row written BEFORE the platform call
+        sending --> sent: platform accepted (2xx), row finished
+        sending --> failed: platform refused, or stuck over 10 min (sweep)
         sent --> failed: statuses webhook reports failure
         sent --> delivered: declared, not written yet
         delivered --> read: declared, not written yet
@@ -1263,6 +1326,27 @@ stateDiagram-v2
 ```
 
 `mid` is the platform's id with a **unique sparse** index. A webhook delivered twice, or the echo of our own send, tries to insert the same `mid` and is folded into the existing message.
+
+### Sending exactly once: `clientKey` and `sending`
+
+A reply from our app writes its row **first**, then calls the platform. On WhatsApp nothing echoes an API send back, so without that row a reply could reach the customer and never appear in the inbox.
+
+```mermaid
+sequenceDiagram
+    participant UI as Agent's browser
+    participant API
+    participant M as messages
+    participant P as Meta
+    UI->>API: send "On its way" (clientKey: k1)
+    API->>M: insert {conversationId, clientKey: k1, deliveryStatus: sending}
+    Note over M: unique {conversationId, clientKey}:<br/>a retry with k1 finds this row instead of sending twice
+    API->>P: send
+    P-->>API: accepted (mid)
+    API->>M: set {mid, deliveryStatus: sent}
+    Note over API,M: if this last step fails, a worker job finishes it,<br/>and a sweep every 5 min marks rows stuck over 10 min as failed
+```
+
+A `sending` row is **not a reply yet**: the SLA clock, handler figures and the messages-sent count all leave it out. The partial index `{sentAt}` where `deliveryStatus: 'sending'` holds only in-flight rows, so the sweep stays cheap however many messages exist.
 
 ## Session
 
@@ -1383,10 +1467,11 @@ sequenceDiagram
     participant C as conversations
     participant S as sessions
     participant M as messages
-    W->>C: upsert by {pageId, participantId}<br/>(preview, lastMessageAt, unreadCount+1)
+    W->>C: upsert by {brandId, pageId, participantId}<br/>(preview, lastMessageAt, unreadCount+1)
     W->>S: latest session of the conversation
     alt latest is resolved or none
         W->>S: insert Session {sequence: previous + 1, status: pending}
+        Note over S: unique {conversationId, sequence}: if two first messages race,<br/>the loser gets 11000 and joins the winner's session
     end
     W->>M: insert Message {conversationId, sessionId, mid}
     Note over M: duplicate mid → already stored, stop

@@ -20,15 +20,16 @@ interface IBaseSchema extends Document {
 // Create the base schema with TypeScript
 const baseSchema = new Schema<IBaseSchema>(
   {
+    // Not indexed: nothing looks records up by these alone, and `updatedAt` changes on
+    // every write. A read that sorts by `createdAt` does it after a narrower filter (a company's
+    // users, a session's notes) or through a compound index of its own (notifications).
     createdAt: {
       type: Date,
       default: () => new Date(),
-      index: true,
     },
     updatedAt: {
       type: Date,
       default: () => new Date(),
-      index: true,
     },
   },
   { timestamps: true }
@@ -39,13 +40,13 @@ export { baseSchema };
 ```
 {/* /schema */}
 
-`schema.add(baseSchema)` copies these two paths into a model, and `{ timestamps: true }` on the base makes Mongoose set them on every save. Both are **indexed**, which costs a write per document change. That is why the high-churn derived collections skip it:
+`schema.add(baseSchema)` copies these two paths into a model, and `{ timestamps: true }` on the base makes Mongoose set them on every save. Since revision `6635ac6` neither is **indexed**: nothing looks records up by these alone, and `updatedAt` changes on every write. A read that sorts by `createdAt` filters first, with a compound index of its own (`sessionnotes {sessionId, createdAt}`). Other models keep time their own way:
 
 | How time is kept | Models | Why |
 | --- | --- | --- |
-| `baseSchema` (indexed `createdAt`, `updatedAt`) | Company, User, Department, Team, Role, RoleChange, Brand, BrandTag, FixedReply, Setting, Customer, Conversation, Message, Session, SessionNote, Comment, AlertRule, File | Ordinary records |
+| `baseSchema` (`createdAt`, `updatedAt`, not indexed) | Company, User, Department, Team, Role, RoleChange, Brand, BrandTag, FixedReply, Setting, Customer, Conversation, Message, Session, SessionNote, Comment, AlertRule | Ordinary records |
 | `{ timestamps: true }`, not indexed | QueryHandling, QueryTurn | Rewritten on every change; nothing reads by time |
-| Own `createdAt` only | NotificationMute, Notification (with a 180-day TTL) | Written once |
+| Own `createdAt` only | NotificationMute, Notification (180-day TTL), CommentReplyAttempt (7-day TTL) | Written once |
 | None (`versionKey: false`) | OverviewDay, CustomerWeek, RollupDay, RollupRun, RollupRunDay, RollupDirtyDay | Rollup rows carry their own `day`, `computedAt` or `startedAt` |
 
 ## The six ways one record relates to another
@@ -98,10 +99,11 @@ Other secrets are not hidden but **stripped on serialization**: `Brand.toJSON` d
 
 | Model | Virtual | Built from |
 | --- | --- | --- |
-| Company, Brand | `logoUrl` | `BASE_URL/uploads/` + `logo` |
-| User | `avatarUrl` | `BASE_URL/uploads/` + `avatar` |
+| Company, Brand | `logoUrl` | `imageUrl(logo)`: the object-storage public URL of the key, or `BASE_URL/api/v1/media/<key>` when there is no public base |
+| User | `avatarUrl` | `imageUrl(avatar)`, the same way |
 | Brand | `facebookConnected`, `instagramConnected`, `whatsappConnected` | the channel's `connected` flag |
-| File | `url` | S3 bucket URL + `key` |
+
+Images moved from the API server's local `uploads/` folder to object storage in November. `logo` and `avatar` still store only the **key**, so changing where images are served from is a code change, not a data migration.
 
 ## One collection, several shapes: discriminators
 
@@ -131,13 +133,13 @@ Details are in [Settings](/docs/listenyzen/settings).
 
 | Kind | Example | Meaning |
 | --- | --- | --- |
-| **Unique** | `Conversation {pageId, participantId}` | One thread per page and customer: repeated webhooks fold into one document |
+| **Unique** | `Conversation {brandId, pageId, participantId}` | One thread per brand, page and customer: repeated webhooks fold into one document |
 | **Sparse unique** | `Message {mid}` | Unique only among documents that have the field |
-| **Partial** | `Session {brandId, assignee.id, …} where assignee.id exists` | Only matching documents are indexed, so the index stays small. A query must repeat the filter to use it. |
+| **Partial** | `Conversation {brandId, assignee.id, …} where assignee.id exists` | Only matching documents are indexed, so the index stays small. A query must repeat the filter to use it. |
 | **TTL** | `Notification.createdAt expires 180 days` | MongoDB deletes the document itself |
 | **Compound sort** | `{brandId, lastMessageAt: -1, _id: -1}` | Filter + sort straight from the index; `_id` breaks ties for cursor pages |
 
-`autoIndex` builds indexes automatically only outside production. In production every index is created by hand. The [index reference](/docs/listenyzen/files-and-indexes#every-index) lists all of them.
+`autoIndex` builds indexes automatically only outside production. In production every index is created by hand. The [index reference](/docs/listenyzen/indexes) lists all of them.
 
 ## Check yourself
 

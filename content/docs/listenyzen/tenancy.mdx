@@ -9,7 +9,7 @@ description: "Who owns the data and who works it: the tenant, its staff, and the
 ```ts title="server/src/modules/company/schema.ts" lineNumbers
 import mongoose, { Document, Model, Schema, Types } from 'mongoose';
 import { baseSchema } from '@/libraries/db/base-schema';
-import configs from '@/configs';
+import { imageUrl } from '@/libraries/storage/images';
 
 export const COMPANY_STATUS = ['active', 'inactive'] as const;
 export type CompanyStatus = (typeof COMPANY_STATUS)[number];
@@ -17,7 +17,7 @@ export type CompanyStatus = (typeof COMPANY_STATUS)[number];
 export interface ICompany extends Document {
   name: string;
   status: CompanyStatus;
-  // Storage key of an optional logo relative to the uploads dir, e.g. 'companies/acme-...png'.
+  // Object-storage key of an optional logo, e.g. 'companies/acme-...png' (storage/images.ts).
   logo?: string;
   // The company_owner who owns/created the company (set during provisionCompany).
   ownerId?: Types.ObjectId;
@@ -37,9 +37,9 @@ const companySchema = new Schema<ICompany>(
 
 companySchema.add(baseSchema);
 
-// Absolute public URL for the logo, built from the locally-served uploads path.
+// Absolute URL for the logo in object storage (storage/images.ts).
 companySchema.virtual('logoUrl').get(function (this: ICompany) {
-  return this.logo ? `${configs.BASE_URL}/uploads/${this.logo}` : null;
+  return imageUrl(this.logo);
 });
 
 const CompanyModel: Model<ICompany> = mongoose.model<ICompany>('Company', companySchema);
@@ -55,7 +55,7 @@ import mongoose, { Schema, Document, Model, Query, Types } from 'mongoose';
 import { ROLE_PATHS, raiseUserRoleWrite, touchesRole, type RoleWriteTargets } from './role-writes';
 import { baseSchema } from '@/libraries/db/base-schema';
 import { ROLE_VALUES, Role } from '@/auth/roles';
-import configs from '@/configs';
+import { imageUrl } from '@/libraries/storage/images';
 
 /** An inactive user can't sign in or refresh a session; their history and grants are kept. */
 export const USER_STATUSES = ['active', 'inactive'] as const;
@@ -78,7 +78,7 @@ export interface User extends Document {
   // Query managers only: the operational role whose permissions apply (modules/role). Absent = the
   // Company's seeded Query manager role.
   roleId?: Types.ObjectId;
-  // Storage key of an optional avatar relative to the uploads dir, e.g. 'avatars/jane-...png'.
+  // Object-storage key of an optional avatar, e.g. 'avatars/jane-...png' (storage/images.ts).
   avatar?: string;
   // Deactivated users keep their record (names on history, grants) but can't sign in.
   status: UserStatus;
@@ -91,7 +91,7 @@ export interface IUser extends User, Document {
 const userSchema = new Schema<IUser>(
   {
     name: { type: String, required: true },
-    email: { type: String, required: true, unique: true, index: true },
+    email: { type: String, required: true, unique: true },
     role: { type: String, required: true, enum: [...ROLE_VALUES] },
     status: { type: String, enum: [...USER_STATUSES], default: 'active' },
     deactivatedAt: { type: Date },
@@ -100,7 +100,9 @@ const userSchema = new Schema<IUser>(
     // `.select('+password')`; see getByEmail and getByIdWithPassword in ./service.
     password: { type: String, required: true, select: false },
     companyId: { type: Schema.Types.ObjectId, ref: 'Company', index: true },
-    teamId: { type: Schema.Types.ObjectId, ref: 'Team' },
+    // Indexed: team member lists (`team/stats.ts`, the Handler view's team) look users
+    // up by team without a company filter.
+    teamId: { type: Schema.Types.ObjectId, ref: 'Team', index: true },
     departmentId: { type: Schema.Types.ObjectId, ref: 'Department' },
     roleId: { type: Schema.Types.ObjectId, ref: 'Role' },
     avatar: { type: String },
@@ -129,9 +131,9 @@ const userSchema = new Schema<IUser>(
 // Add the base schema properties
 userSchema.add(baseSchema);
 
-// Absolute public URL for the avatar, built from the locally-served uploads path.
+// Absolute URL for the avatar in object storage (storage/images.ts).
 userSchema.virtual('avatarUrl').get(function (this: IUser) {
-  return this.avatar ? `${configs.BASE_URL}/uploads/${this.avatar}` : null;
+  return imageUrl(this.avatar);
 });
 
 // Hash password before saving
@@ -202,7 +204,8 @@ export interface IDepartment extends Document {
 const departmentSchema = new Schema<IDepartment>({
   name: { type: String, required: true, trim: true },
   status: { type: String, enum: [...DEPARTMENT_STATUS], default: 'active' },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed alone: {companyId, name} below leads with it.
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
 });
 
 departmentSchema.add(baseSchema);

@@ -1,0 +1,75 @@
+---
+title: "Every index"
+description: "A complete reference of the 91 declared indexes across all 28 collections, how to read one, and why the November cleanup removed 57 of them."
+---
+
+## Every index
+
+The schemas declare **91 indexes** across 28 collections. MongoDB's automatic `_id` index comes on top of these. In production `autoIndex` is off, so every one of them is built by hand.
+
+```mermaid
+xychart-beta
+    title "Declared indexes per collection"
+    x-axis [comments, sessions, conversations, messages, brands, queryhandlings, queryturns, notifications, users, roles, rollupruns, teams, rolechanges, commentreplyattempts, rollupdirtydays, notificationmutes, companies, departments, brandtags, fixedreplies, settings, customers, sessionnotes, overviewdays, customerweeks, rollupdays, rolluprundays, alertrules]
+    y-axis "indexes" 0 --> 20
+    bar [18, 12, 8, 6, 4, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+```
+
+The busiest collections have the most indexes because the list screens filter by **one field at a time** and always sort the same way. Each filter gets its own `{brandId, field, sort, _id}` index, so the filter and the sort both come straight from the index.
+
+## Why 57 indexes were removed
+
+Between revisions `18e6d95` (148 indexes) and `6635ac6` (91), Listenyzen pruned every index that no read needs. Each one costs a write on every insert and update. Three rules decided it:
+
+| Rule | Removed | Kept instead |
+| --- | --- | --- |
+| **Nothing reads by it alone** | `createdAt` and `updatedAt` on every `baseSchema` model (two per model). `updatedAt` changes on every write. | Reads that sort by `createdAt` filter first, e.g. `sessionnotes {sessionId, createdAt}` and `notifications {userId, createdAt: -1, _id: -1}` |
+| **A compound index already starts with it** | single `brandId`, `companyId`, `conversationId`, `sessionId` indexes on conversations, messages, sessions, comments, notes and customers | MongoDB uses a compound index for any query on its **prefix**: `{brandId, lastMessageAt, _id}` also serves `{brandId}` |
+| **No read needs it any more** | `sessions {brandId, tags}`, `{brandId, lastActivityAt, _id}`, `{conversationId, firstCustomerMessageAt}`; `messages {conversationId, sentAt}`; brand grant arrays; comments' resolved-roots partial index | the reads that replaced them, e.g. `conversations.firstSeenAt` for new vs returning customers |
+
+```mermaid
+flowchart LR
+    q1["find({ brandId: X })"] --> idx["{ brandId: 1, lastMessageAt: -1, _id: -1 }"]
+    q2["find({ brandId: X }).sort({ lastMessageAt: -1 })"] --> idx
+    q3["find({ lastMessageAt: … })"] -.->|"not a prefix: can't use it"| idx
+```
+
+Some indexes were **added** at the same time: uniqueness that guards a race (`sessions {conversationId, sequence}`, `messages {conversationId, clientKey}`, `brands instagram.accountId`), lookups by assignee alone (`{assignee.id}` partial on sessions and comments), and every comment list index became **partial on thread roots** ([Comments](/docs/listenyzen/comments#why-so-many-indexes)).
+
+### How to read an index
+
+```mermaid
+flowchart LR
+    i["{ brandId: 1, status: 1, lastActivityAt: -1, _id: -1 }"]
+    i --> e["Equality first<br/>brandId = X, status = 'hold'"]
+    i --> s["Then the sort<br/>newest activity first"]
+    i --> t["_id breaks ties<br/>stable cursor pages"]
+```
+
+| Pattern | Why | Example |
+| --- | --- | --- |
+| Equality → sort → `_id` | Filter and order from one index, no in-memory sort | Every `{brandId, X, lastMessageAt: -1, _id: -1}` |
+| Equality → range → covered fields | Count or sum without fetching documents | `queryhandlings {brandId, handledAt, queryManagerId, teamId, source, platform}` |
+| Partial | Index only the documents a query cares about. The query must repeat the filter. | `messages {brandId, sentAt}` where `direction: 'incoming'` |
+| Unique | Make the database enforce one-of | `conversations {brandId, pageId, participantId}`, `notifications {eventId, userId}` |
+| Sparse unique | Unique among documents that have the field | `mid`, `commentId`, `facebook.pageId` |
+| Multikey | Index each array element | `conversations {brandId, tags, …}`, `sessions {brandId, statusLog.at, platform}` |
+| TTL | Delete documents after a time | `notifications.createdAt` (180 days), `commentreplyattempts.createdAt` (7 days) |
+
+### The full list
+
+<IndexTable />
+
+## Check yourself
+
+<details>
+<summary>The comments list adds a "language" filter tomorrow. What does the schema need?</summary>
+
+A `{brandId: 1, language: 1, lastActivityAt: -1, _id: -1}` index. Without it, a filter that rarely matches scans the whole brand.
+</details>
+
+<details>
+<summary>Why does the Message partial index on `{brandId, sentAt}` need the query to say `direction: 'incoming'`?</summary>
+
+MongoDB uses a partial index only when the query's filter guarantees the partial condition. Otherwise the index might be missing matching documents.
+</details>

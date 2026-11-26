@@ -24,7 +24,7 @@ export interface StoredBucket {
   min: number;
 }
 
-// The SLA page's relative histogram bins (FR-10.6.9a): a duration as a share of the item's own
+// The SLA page's relative histogram bins: a duration as a share of the item's own
 // target, < 25%, 25–50%, 50–75%, 75–100%, 100–200%, > 200% (docs/sla-page-tabs.md).
 export const RELATIVE_BIN_EDGES = [0.25, 0.5, 0.75, 1, 2] as const;
 export const RELATIVE_BINS = RELATIVE_BIN_EDGES.length + 1;
@@ -88,10 +88,10 @@ export interface OverviewDay {
   resolution: StoredDurations;
   slaResolved: SlaResolvedCounts;
   slaCompliance: SlaComplianceCounts;
-  // Turns answered on the day (T5: by the answer's day): their wait, business (`responseMs`) and
+  // Turns answered on the day (by the answer's day): their wait, business (`responseMs`) and
   // wall clock; the wall-clock buckets' counts are the turns answered.
   turnResponse: StoredDurations;
-  // Sent on the day: outgoing DM messages neither automatic nor failed (H3), and the page's
+  // Sent on the day: outgoing DM messages neither automatic nor failed, and the page's
   // outgoing comment replies.
   messagesSent: number;
   // Inbound by hour of the day (00–23): DM messages; customer comments, replies included.
@@ -113,19 +113,19 @@ export interface HandlerDay {
   queryManagerId: Types.ObjectId;
   // The team stamped on the handling record; null when it had none.
   teamId: Types.ObjectId | null;
-  // Handled on the day (H2).
+  // Handled on the day.
   handled: number;
-  // Decided on the day (H11 / H12).
+  // Decided on the day.
   resolved: number;
   unresolved: number;
-  // First responses on the day (H13): how many, and their business-time sum.
+  // First responses on the day: how many, and their business-time sum.
   firstResponseAnswered: number;
   firstResponseTotalMs: number;
-  // Turns they answered on the day while holding the query (T5), and the wall-clock sum of their
+  // Turns they answered on the day while holding the query, and the wall-clock sum of their
   // own part of the wait (docs/team-view-handlers.md).
   turnsAnswered: number;
   turnResponseWallTotalMs: number;
-  // Messages they sent on the day (TP-A3): DM messages and comment replies, filed under their team
+  // Messages they sent on the day: DM messages and comment replies, filed under their team
   // at calculation time (docs/handler-view-summary.md).
   messagesSent: number;
   // Owned (docs/handler-view-tabs.md): the queries this query manager held when they were closed

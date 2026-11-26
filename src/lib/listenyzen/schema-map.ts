@@ -2,7 +2,7 @@
 // indexes. Transcribed from the Listenyzen `server/src/**/schema.ts` files (revision in SNAPSHOT);
 // `scripts/sync-listenyzen-schemas.mjs --check` verifies every field name still exists there.
 
-export const SNAPSHOT = { revision: '18e6d95', date: '10 November 2026' } as const;
+export const SNAPSHOT = { revision: '6635ac6', date: '26 November 2026' } as const;
 
 export const DOMAINS = {
   tenancy: { label: 'Tenancy & people', color: '#4f6bed', page: 'tenancy' },
@@ -14,7 +14,6 @@ export const DOMAINS = {
   handling: { label: 'Handler performance', color: '#6d8f1f', page: 'handling' },
   rollups: { label: 'Overview rollups', color: '#5b7c99', page: 'rollups' },
   alerts: { label: 'Alerts & notifications', color: '#c4972b', page: 'alerts' },
-  files: { label: 'Files', color: '#7a7a7a', page: 'files-and-indexes' },
 } as const;
 export type Domain = keyof typeof DOMAINS;
 
@@ -71,7 +70,9 @@ export const MODELS: Model[] = [
       { n: 'logo', t: 'string', note: 'storage key under uploads/; virtual logoUrl' },
       { n: 'ownerId', t: objectId, ref: 'User', note: 'the company_owner who created it' },
     ],
-    indexes: ['name !', 'createdAt', 'updatedAt'],
+    indexes: [
+      'name !',
+    ],
   },
   {
     name: 'User',
@@ -88,12 +89,16 @@ export const MODELS: Model[] = [
       { n: 'deactivatedAt', t: 'Date' },
       { n: 'password', t: 'string', req: true, hidden: true, note: 'bcrypt hash; stripped by toJSON too' },
       { n: 'companyId', t: objectId, ref: 'Company', note: 'absent for super_admin' },
-      { n: 'teamId', t: objectId, ref: 'Team', note: 'query managers: required by the service' },
+      { n: 'teamId', t: objectId, ref: 'Team', note: 'query managers: required by the service; indexed for team member lists' },
       { n: 'departmentId', t: objectId, ref: 'Department', denorm: true, note: "always the team's department" },
       { n: 'roleId', t: objectId, ref: 'Role', note: "query managers: the role whose permissions apply; absent = the company's seeded Query manager role" },
       { n: 'avatar', t: 'string', note: 'storage key; virtual avatarUrl' },
     ],
-    indexes: ['email !', 'companyId', 'createdAt', 'updatedAt'],
+    indexes: [
+      'email !',
+      'companyId',
+      'teamId',
+    ],
   },
   {
     name: 'Department',
@@ -107,7 +112,9 @@ export const MODELS: Model[] = [
       { n: 'status', t: "'active' | 'inactive'", def: "'active'" },
       { n: 'companyId', t: objectId, req: true, ref: 'Company' },
     ],
-    indexes: ['companyId', '{companyId, name} !', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{companyId, name} !',
+    ],
   },
   {
     name: 'Team',
@@ -122,7 +129,10 @@ export const MODELS: Model[] = [
       { n: 'departmentId', t: objectId, req: true, ref: 'Department', immutable: true, note: 'never moves' },
       { n: 'companyId', t: objectId, req: true, ref: 'Company', denorm: true },
     ],
-    indexes: ['companyId', '{departmentId, name} ! (case-insensitive collation)', 'createdAt', 'updatedAt'],
+    indexes: [
+      'companyId',
+      '{departmentId, name} ! (case-insensitive collation)',
+    ],
   },
 
   // ── Roles ──────────────────────────────────────────────────────────────
@@ -147,8 +157,6 @@ export const MODELS: Model[] = [
       '{companyId, name} ! (case-insensitive collation)',
       '{companyId, isDefault} ! partial: isDefault true',
       '{companyId, seedKey} ! partial: seedKey exists',
-      'createdAt',
-      'updatedAt',
     ],
   },
   {
@@ -168,7 +176,10 @@ export const MODELS: Model[] = [
       { n: 'changedBy.id', t: objectId, req: true, ref: 'User' },
       { n: 'changedBy.name', t: 'string', req: true, denorm: true },
     ],
-    indexes: ['{companyId, _id: -1}', '{roleId, _id: -1}', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{companyId, _id: -1}',
+      '{roleId, _id: -1}',
+    ],
   },
 
   // ── Brand ──────────────────────────────────────────────────────────────
@@ -185,7 +196,7 @@ export const MODELS: Model[] = [
       { n: 'logo', t: 'string', req: true, note: 'storage key; virtual logoUrl' },
       { n: 'status', t: "'active' | 'inactive'", def: "'active'" },
       { n: 'companyId', t: objectId, req: true, ref: 'Company' },
-      { n: 'departmentIds', t: 'ObjectId[]', ref: 'Department', note: 'grant: every member sees the brand' },
+      { n: 'departmentIds', t: 'ObjectId[]', ref: 'Department', note: 'grant: every member sees the brand (not indexed)' },
       { n: 'teamIds', t: 'ObjectId[]', ref: 'Team', note: 'grant: every team member' },
       { n: 'queryManagerIds', t: 'ObjectId[]', ref: 'User', note: 'grant: individual agents' },
       { n: 'facebook', t: '{ pageId, pageName, accessToken, userAccessToken, connected, webhook… }', note: 'embedded; tokens stripped from JSON' },
@@ -193,15 +204,10 @@ export const MODELS: Model[] = [
       { n: 'whatsapp', t: '{ wabaId, phoneNumberId, displayPhoneNumber, verifiedName, accessToken, registered, registrationPin, connected }', note: 'embedded; token and PIN stripped' },
     ],
     indexes: [
-      'companyId',
-      'departmentIds (multikey)',
-      'teamIds (multikey)',
-      'queryManagerIds (multikey)',
       'facebook.pageId ! sparse',
       'whatsapp.phoneNumberId ! sparse',
+      'instagram.accountId ! sparse',
       '{companyId, name} !',
-      'createdAt',
-      'updatedAt',
     ],
   },
   {
@@ -218,7 +224,9 @@ export const MODELS: Model[] = [
       { n: 'nameLower', t: 'string', req: true, note: 'for case-insensitive uniqueness' },
       { n: 'archived', t: 'boolean', def: 'false', note: 'the delete: hidden from the picker, still renders' },
     ],
-    indexes: ['companyId', '{brandId, nameLower} !', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{brandId, nameLower} !',
+    ],
   },
   {
     name: 'FixedReply',
@@ -233,7 +241,9 @@ export const MODELS: Model[] = [
       { n: 'brandId', t: objectId, req: true, ref: 'Brand' },
       { n: 'companyId', t: objectId, req: true, ref: 'Company', denorm: true },
     ],
-    indexes: ['brandId', 'companyId', 'createdAt', 'updatedAt'],
+    indexes: [
+      'brandId',
+    ],
   },
 
   // ── Settings ───────────────────────────────────────────────────────────
@@ -254,7 +264,9 @@ export const MODELS: Model[] = [
       { n: 'changedBy.id', t: objectId, req: true, ref: 'User' },
       { n: 'changedBy.name', t: 'string', req: true, denorm: true, note: 'snapshot: survives rename' },
     ],
-    indexes: ['{scope, scopeId, type, version: -1} !', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{scope, scopeId, type, version: -1} !',
+    ],
     variants: [
       { name: 'SlaSetting', key: 'type', value: 'sla' },
       { name: 'BusinessHoursSetting', key: 'type', value: 'business-hours' },
@@ -269,9 +281,10 @@ export const MODELS: Model[] = [
     domain: 'messaging',
     file: `${S}/customer/schema.ts`,
     time: 'baseSchema',
-    summary: 'The CRM record of one person on one page. Keyed by (platform, pageId, externalId).',
+    summary: 'The CRM record of one person on one page of one brand. Keyed by (companyId, brandId, platform, pageId, externalId).',
     fields: [
       { n: 'companyId', t: objectId, req: true, ref: 'Company', denorm: true },
+      { n: 'brandId', t: objectId, req: true, ref: 'Brand', note: 'one record per brand, page and person' },
       { n: 'platform', t: "'facebook' | 'instagram' | 'whatsapp'", req: true },
       { n: 'pageId', t: 'string', req: true, note: 'our page / IG account id' },
       { n: 'externalId', t: 'string', req: true, note: "the person's PSID / IGSID = Conversation.participantId" },
@@ -282,7 +295,9 @@ export const MODELS: Model[] = [
       { n: 'address', t: 'string' },
       { n: 'gender', t: "'male' | 'female' | 'other'" },
     ],
-    indexes: ['companyId', '{platform, pageId, externalId} !', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{companyId, brandId, platform, pageId, externalId} !',
+    ],
   },
   {
     name: 'Conversation',
@@ -299,6 +314,7 @@ export const MODELS: Model[] = [
       { n: 'participantId', t: 'string', req: true, note: 'PSID / IGSID / wa_id' },
       { n: 'participantName', t: 'string', def: "''" },
       { n: 'participantAvatarUrl', t: 'string' },
+      { n: 'participantAvatarKey', t: 'string', note: 'our object-storage copy of the profile picture' },
       { n: 'customerId', t: objectId, ref: 'Customer', note: 'linked lazily on first CRM save' },
       { n: 'lastMessageText', t: 'string', def: "''", denorm: true },
       { n: 'lastMessageAt', t: 'Date', def: 'now', denorm: true },
@@ -310,20 +326,17 @@ export const MODELS: Model[] = [
       { n: 'assignee.id', t: objectId, poly: ['User', 'Department', 'Team'], denorm: true },
       { n: 'mirrorVersion', t: 'number', note: 'compare-and-swap guard for the mirror' },
       { n: 'tags', t: 'ObjectId[]', def: '[]', ref: 'BrandTag', denorm: true, note: 'latest session' },
+      { n: 'firstSeenAt', t: 'Date', denorm: true, note: "earliest session clock start ($min); new vs returning customers" },
     ],
     indexes: [
-      'brandId',
-      'companyId',
-      'customerId',
-      '{pageId, participantId} !',
+      '{brandId, pageId, participantId} !',
       '{brandId, lastMessageAt: -1, _id: -1}',
       '{brandId, assignee.id, lastMessageAt: -1, _id: -1} partial: assigned',
       '{brandId, platform, lastMessageAt: -1, _id: -1}',
       '{brandId, status, lastMessageAt: -1, _id: -1}',
       '{brandId, sentiment, lastMessageAt: -1, _id: -1}',
       '{brandId, tags, lastMessageAt: -1, _id: -1}',
-      'createdAt',
-      'updatedAt',
+      '{brandId, platform, firstSeenAt} partial: firstSeenAt exists',
     ],
   },
   {
@@ -340,6 +353,7 @@ export const MODELS: Model[] = [
       { n: 'platform', t: "'facebook' | 'instagram' | 'whatsapp'", req: true },
       { n: 'direction', t: "'incoming' | 'outgoing'", req: true },
       { n: 'mid', t: 'string', unique: true, note: 'platform message id; unique sparse (idempotency)' },
+      { n: 'clientKey', t: 'string', note: "sender's idempotency key, unique per conversation" },
       { n: 'senderId', t: 'string', req: true, note: 'PSID for incoming, pageId for outgoing' },
       { n: 'senderUserId', t: objectId, ref: 'User', note: 'agent who sent it from our app' },
       { n: 'senderName', t: 'string' },
@@ -349,21 +363,17 @@ export const MODELS: Model[] = [
       { n: 'attachments', t: '{ type, url, storageKey, name, mediaId, mimeType, status }[]', def: '[]' },
       { n: 'reactions', t: '{ emoji, reaction, source, reactorId, at }[]', def: '[]' },
       { n: 'template', t: '{ name, language, category }', note: 'WhatsApp template sends only' },
-      { n: 'deliveryStatus', t: "'sent' | 'delivered' | 'read' | 'failed'", note: 'outbound only' },
+      { n: 'deliveryStatus', t: "'sending' | 'sent' | 'delivered' | 'read' | 'failed'", note: "outbound only; 'sending' is written before the platform call" },
       { n: 'failure', t: '{ code, title, details, message, owner, at }', note: "with deliveryStatus 'failed'" },
       { n: 'sentAt', t: 'Date', def: 'now' },
     ],
     indexes: [
-      'conversationId',
-      'sessionId',
-      'brandId',
-      '{conversationId, sentAt}',
       '{sessionId, sentAt}',
       '{brandId, sentAt} partial: incoming',
       '{brandId, sentAt, platform, isAutomatic, deliveryStatus, senderUserId} partial: outgoing',
       'mid ! sparse',
-      'createdAt',
-      'updatedAt',
+      '{conversationId, clientKey} ! partial: clientKey exists',
+      '{sentAt} partial: sending',
     ],
   },
   {
@@ -382,7 +392,7 @@ export const MODELS: Model[] = [
       { n: 'sentiment', t: "'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'MIXED'", def: "'NEUTRAL'" },
       { n: 'startedAt', t: 'Date', def: 'now' },
       { n: 'lastActivityAt', t: 'Date', def: 'now', note: 'bumped by every message' },
-      { n: 'sequence', t: 'number', req: true, note: '1-based episode number in the conversation' },
+      { n: 'sequence', t: 'number', req: true, note: '1-based episode number; unique per conversation' },
       { n: 'resolvedAt', t: 'Date' },
       { n: 'statusChangedBy', t: objectId, ref: 'User' },
       { n: 'statusChangedAt', t: 'Date' },
@@ -408,25 +418,18 @@ export const MODELS: Model[] = [
       { n: 'sla', t: '{ slaVersion, hoursVersion, tierVersion, firstResponse, resolution, firstResponseMs, resolutionMs, messagesSeen, … }' },
     ],
     indexes: [
-      'conversationId',
-      'brandId',
-      'companyId',
+      '{conversationId, sequence} !',
       '{conversationId, startedAt, _id}',
       '{conversationId, lastActivityAt: -1, _id: -1}',
-      '{brandId, lastActivityAt: -1, _id: -1}',
       '{brandId, status, resolvedAt, platform}',
       '{brandId, statusLog.at, platform} partial: ever held',
       '{brandId, statusChangedAt, platform} partial: unresolved',
       '{brandId, firstCustomerMessageAt}',
-      '{conversationId, firstCustomerMessageAt}',
       '{brandId, firstResponseAt} partial: has sla',
       '{brandId, resolvedAt} partial: has sla',
       '{brandId, sla.firstResponse.dueAt} partial: has sla',
       '{brandId, sla.resolution.dueAt} partial: has sla',
-      '{brandId, assignee.id, lastActivityAt: -1, _id: -1} partial: assigned',
-      '{brandId, tags}',
-      'createdAt',
-      'updatedAt',
+      '{assignee.id} partial: assigned',
     ],
   },
   {
@@ -444,7 +447,9 @@ export const MODELS: Model[] = [
       { n: 'authorName', t: 'string', def: "''", denorm: true },
       { n: 'text', t: 'string', req: true },
     ],
-    indexes: ['sessionId', 'conversationId', 'companyId', '{sessionId, createdAt}', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{sessionId, createdAt}',
+    ],
   },
 
   // ── Comments ───────────────────────────────────────────────────────────
@@ -464,16 +469,17 @@ export const MODELS: Model[] = [
       { n: 'platform', t: "'facebook' | 'instagram'", req: true },
       { n: 'direction', t: "'incoming' | 'outgoing'", req: true },
       { n: 'commentId', t: 'string', unique: true, note: 'platform id; unique sparse' },
-      { n: 'parentCommentId', t: 'string', note: "parent's platform commentId; absent on a root" },
+      { n: 'parentCommentId', t: 'string', note: "parent's platform commentId; absent on a root (never an explicit null)" },
       { n: 'authorId', t: 'string', req: true, note: 'platform author id = Customer.externalId (IG)' },
       { n: 'authorName', t: 'string', def: "''" },
       { n: 'authorAvatarUrl', t: 'string' },
       { n: 'senderUserId', t: objectId, ref: 'User' },
       { n: 'text', t: 'string', def: "''" },
       { n: 'attachmentUrl', t: 'string' },
+      { n: 'attachmentStorageKey', t: 'string', note: "our copy of the customer's photo / video" },
       { n: 'attachmentType', t: "'image' | 'video'" },
       { n: 'status', t: "'pending' | 'unresolved' | 'resolved' | 'hold'", def: "'pending'" },
-      { n: 'sentiment', t: "'POSITIVE' | 'NEUTRAL' | 'NEGATIVE'", note: 'no default' },
+      { n: 'sentiment', t: "'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'MIXED'", note: "no default; the session's set" },
       { n: 'resolutionSummary', t: 'string' },
       { n: 'sessionType', t: "'complain' | 'inquiry' | … (as Session)" },
       { n: 'topicTags', t: 'string[]', def: '[]', note: 'ML labels, free strings' },
@@ -499,32 +505,44 @@ export const MODELS: Model[] = [
       { n: 'slaRevision', t: 'number', note: 'thread SLA write guard' },
     ],
     indexes: [
-      'brandId',
-      'companyId',
       'commentId ! sparse',
       '{brandId, platformPostId, parentCommentId, commentedAt, _id}',
       '{brandId, platform, commentedAt}',
       '{brandId, status, resolvedAt}',
-      '{brandId, resolvedAt, platform} partial: resolved incoming roots',
       '{brandId, statusLog.at, platform} partial: ever held',
       '{brandId, statusChangedAt, platform} partial: unresolved',
       '{brandId, firstResponseAt} partial: has sla',
       '{brandId, resolvedAt} partial: has sla',
       '{brandId, sla.firstResponse.dueAt} partial: has sla',
       '{brandId, sla.resolution.dueAt} partial: has sla',
-      '{brandId, lastActivityAt: -1, _id: -1}',
-      '{brandId, assignee.id, lastActivityAt: -1, _id: -1} partial: assigned',
-      '{brandId, tags, lastActivityAt: -1, _id: -1}',
-      '{brandId, platformPostId, lastActivityAt: -1, _id: -1}',
-      '{brandId, platform, lastActivityAt: -1, _id: -1}',
-      '{brandId, status, lastActivityAt: -1, _id: -1}',
-      '{brandId, sentiment, lastActivityAt: -1, _id: -1}',
-      'createdAt',
-      'updatedAt',
+      '{assignee.id} partial: assigned',
+      '{brandId, lastActivityAt: -1, _id: -1} partial: roots',
+      '{brandId, assignee.id, lastActivityAt: -1, _id: -1} partial: assigned roots',
+      '{brandId, tags, lastActivityAt: -1, _id: -1} partial: roots',
+      '{brandId, platformPostId, lastActivityAt: -1, _id: -1} partial: roots',
+      '{brandId, platform, lastActivityAt: -1, _id: -1} partial: roots',
+      '{brandId, status, lastActivityAt: -1, _id: -1} partial: roots',
+      '{brandId, sentiment, lastActivityAt: -1, _id: -1} partial: roots',
     ],
   },
 
   // ── Handling ───────────────────────────────────────────────────────────
+  {
+    name: 'CommentReplyAttempt',
+    collection: 'commentreplyattempts',
+    domain: 'comments',
+    file: `${S}/comment/reply-attempt.ts`,
+    time: 'createdAt',
+    summary: 'The idempotency claim of one comment reply posted from our platform, so a retry never posts it twice. Expires after 7 days.',
+    fields: [
+      { n: 'brandId', t: objectId, req: true, ref: 'Brand' },
+      { n: 'repliedToId', t: objectId, req: true, ref: 'Comment', note: 'our id of the comment replied to' },
+      { n: 'clientKey', t: 'string', req: true, note: "the sender's idempotency key, unique under the comment" },
+      { n: 'platformCommentId', t: 'string', note: "the posted reply's platform id; absent until the post is accepted" },
+      { n: 'createdAt', t: 'Date', def: 'now', note: 'TTL: 7 days' },
+    ],
+    indexes: ['{repliedToId, clientKey} !', 'createdAt TTL 7 days'],
+  },
   {
     name: 'QueryHandling',
     collection: 'queryhandlings',
@@ -727,7 +745,9 @@ export const MODELS: Model[] = [
       { n: 'createdBy.id', t: objectId, req: true, ref: 'User', immutable: true },
       { n: 'updatedBy.id', t: objectId, req: true, ref: 'User' },
     ],
-    indexes: ['{companyId, eventKey, enabled}', 'createdAt', 'updatedAt'],
+    indexes: [
+      '{companyId, eventKey, enabled}',
+    ],
   },
   {
     name: 'NotificationMute',
@@ -769,25 +789,6 @@ export const MODELS: Model[] = [
     indexes: ['{userId, createdAt: -1, _id: -1}', '{userId, readAt}', '{eventId, userId} !', 'createdAt TTL 180 days'],
   },
 
-  // ── Files ──────────────────────────────────────────────────────────────
-  {
-    name: 'File',
-    collection: 'files',
-    domain: 'files',
-    file: `${S}/file/schema.ts`,
-    time: 'baseSchema',
-    summary: 'Metadata of an object uploaded through the generic file routes (bytes live in S3-compatible storage).',
-    fields: [
-      { n: 'filename', t: 'string', req: true },
-      { n: 'mimeType', t: 'string', req: true },
-      { n: 'size', t: 'number', req: true, note: 'min 0' },
-      { n: 'key', t: 'string', req: true, unique: true, note: 'object-storage key; virtual url' },
-      { n: 'uploadedBy', t: objectId, ref: 'User' },
-      { n: 'metadata', t: 'Mixed', def: '{}' },
-      { n: 'isTemporary', t: 'boolean', def: 'true' },
-    ],
-    indexes: ['key !', '{uploadedBy}', '{createdAt: -1}', 'createdAt', 'updatedAt'],
-  },
 ];
 
 export interface Relation {

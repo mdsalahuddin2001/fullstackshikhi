@@ -3,7 +3,7 @@ import { DOMAINS, MODELS, RELATIONS, modelByName, type Domain } from '@/lib/list
 // Tables generated from the model map, so every chapter reads the same facts.
 
 const TIME = {
-  baseSchema: 'createdAt / updatedAt from baseSchema (both indexed)',
+  baseSchema: 'createdAt / updatedAt from baseSchema (not indexed)',
   timestamps: 'createdAt / updatedAt from { timestamps: true } (not indexed)',
   createdAt: 'createdAt only',
   none: 'no timestamps',

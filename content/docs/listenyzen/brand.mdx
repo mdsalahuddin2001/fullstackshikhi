@@ -9,7 +9,7 @@ description: "The brand document with its embedded channels and access grants, t
 ```ts title="server/src/modules/brand/schema.ts" lineNumbers
 import mongoose, { Document, Model, Schema, Types } from 'mongoose';
 import { baseSchema } from '@/libraries/db/base-schema';
-import configs from '@/configs';
+import { imageUrl } from '@/libraries/storage/images';
 
 export const BRAND_STATUS = ['active', 'inactive'] as const;
 export type BrandStatus = (typeof BRAND_STATUS)[number];
@@ -19,7 +19,7 @@ export type BrandStatus = (typeof BRAND_STATUS)[number];
 export interface IBrand extends Document {
   name: string;
   email: string;
-  // Storage key of the logo relative to the uploads dir, e.g. 'brands/acme-...png'.
+  // Object-storage key of the logo, e.g. 'brands/acme-...png' (storage/images.ts).
   logo: string;
   status: BrandStatus;
   companyId: Types.ObjectId;
@@ -130,13 +130,14 @@ const brandSchema = new Schema<IBrand>(
     email: { type: String, required: true, trim: true, lowercase: true },
     logo: { type: String, required: true },
     status: { type: String, enum: [...BRAND_STATUS], default: 'active' },
-    companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
-    // Indexed so query managers can list "brands assigned to my department" efficiently.
-    departmentIds: [{ type: Schema.Types.ObjectId, ref: 'Department', index: true }],
-    // Indexed so query managers can list "brands assigned to my team" efficiently.
-    teamIds: [{ type: Schema.Types.ObjectId, ref: 'Team', index: true }],
-    // Indexed so query managers can list "brands assigned to me" efficiently.
-    queryManagerIds: [{ type: Schema.Types.ObjectId, ref: 'User', index: true }],
+    // Not indexed alone: {companyId, name} below serves every company read. The grant
+    // arrays aren't indexed either: brand scope reads them with companyId, and the one read without
+    // it (the department-delete check) runs on the small brands collection.
+    companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
+    // Which departments, teams and query managers the brand grants (brand scope).
+    departmentIds: [{ type: Schema.Types.ObjectId, ref: 'Department' }],
+    teamIds: [{ type: Schema.Types.ObjectId, ref: 'Team' }],
+    queryManagerIds: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     // Connected channels. `_id: false` keeps these as plain embedded objects.
     facebook: {
       type: {
@@ -200,14 +201,18 @@ brandSchema.index({ 'facebook.pageId': 1 }, { unique: true, sparse: true });
 // Same for a WhatsApp business phone number: one brand at a time, sparse for the unconnected.
 brandSchema.index({ 'whatsapp.phoneNumberId': 1 }, { unique: true, sparse: true });
 
+// Same for an Instagram account: Instagram webhooks find their brand by it, and two brands holding
+// one account would route its events to either. Disconnect unsets `instagram` whole.
+brandSchema.index({ 'instagram.accountId': 1 }, { unique: true, sparse: true });
+
 brandSchema.add(baseSchema);
 
 // Unique brand name within a company.
 brandSchema.index({ companyId: 1, name: 1 }, { unique: true });
 
-// Absolute public URL for the logo, built from the locally-served uploads path.
+// Absolute URL for the logo in object storage (storage/images.ts).
 brandSchema.virtual('logoUrl').get(function (this: IBrand) {
-  return this.logo ? `${configs.BASE_URL}/uploads/${this.logo}` : null;
+  return imageUrl(this.logo);
 });
 
 // Convenience booleans for the client so it doesn't have to reach into the subdocs.
@@ -281,7 +286,8 @@ export const TAGS_POPULATE = { path: 'tags', select: 'name' } as const;
 
 const brandTagSchema = new Schema<IBrandTag>({
   brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed: tags are read per brand ({brandId, nameLower} below).
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
   name: { type: String, required: true, trim: true },
   nameLower: { type: String, required: true },
   archived: { type: Boolean, default: false },
@@ -321,7 +327,8 @@ const fixedReplySchema = new Schema<IFixedReply>({
   body: { type: String, required: true, trim: true },
   // Indexed so listing a brand's replies is efficient.
   brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true, index: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed: fixed replies are read per brand.
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
 });
 
 fixedReplySchema.add(baseSchema);
@@ -361,7 +368,7 @@ erDiagram
         ObjectId_array teamIds
         ObjectId_array queryManagerIds
         object facebook "embedded, pageId unique sparse"
-        object instagram "embedded"
+        object instagram "embedded, accountId unique sparse"
         object whatsapp "embedded, phoneNumberId unique sparse"
     }
     BrandTag {
@@ -379,7 +386,7 @@ erDiagram
     }
 ```
 
-The three `}o--o{` lines on the brand are **many-to-many**, stored only on the brand side as arrays of ids. Nothing on Department, Team or User lists its brands. To find them, query `brands` with the array field, which the multikey indexes make fast.
+The three `}o--o{` lines on the brand are **many-to-many**, stored only on the brand side as arrays of ids. Nothing on Department, Team or User lists its brands. To find them, query `brands` with the array field. Since revision `6635ac6` the arrays are **not indexed**: brand scope always reads them together with `companyId` (served by `{companyId, name}`), and the one read without it (checking a department before deleting it) runs on the small brands collection.
 
 ## Brand
 
@@ -400,7 +407,7 @@ flowchart LR
 
 🔒 = removed by the `toJSON` / `toObject` transform `stripChannelSecrets`, so it never reaches the client.
 
-The channels are **embedded** because each brand has at most one of each and they are always read with it. Two sparse unique indexes stop one Facebook page or WhatsApp number from being connected to two brands. "Sparse" means brands without that channel don't all collide on `null`.
+The channels are **embedded** because each brand has at most one of each and they are always read with it. Three sparse unique indexes stop one Facebook page, Instagram account or WhatsApp number from being connected to two brands. The Instagram one is new in `6635ac6`: Instagram webhooks find their brand by `instagram.accountId`, so two brands holding one account would route its events to either. "Sparse" means brands without that channel don't all collide on `null`.
 
 The **tag vocabulary is deliberately not embedded here.** The brand is read on nearly every inbox and comments request just to check visibility, so it is kept at a constant size.
 
@@ -415,7 +422,7 @@ flowchart TB
     U -->|query_manager| C["{ companyId, $or: [<br/>{ departmentIds: my departmentId },<br/>{ teamIds: my teamId },<br/>{ queryManagerIds: my userId } ] }"]
 ```
 
-A query manager sees a brand through **any** of three grants: their department, their team, or by name. An array field compared with a single value means "the array contains it", so each clause is one multikey-index lookup.
+A query manager sees a brand through **any** of three grants: their department, their team, or by name. An array field compared with a single value means "the array contains it", and the `{ companyId }` part narrows the read to one company's brands first.
 
 ```json title="Sample brand (as the API returns it: secrets stripped)"
 {
@@ -444,7 +451,7 @@ A query manager sees a brand through **any** of three grants: their department, 
     "registered": true,
     "connected": true
   },
-  "logoUrl": "https://api.example/uploads/brands/acme-foods-1730000000.png",
+  "logoUrl": "https://media.example/brands/acme-foods-1730000000.png",
   "facebookConnected": true,
   "instagramConnected": false,
   "whatsappConnected": true
@@ -499,9 +506,9 @@ The server stores and serves the raw template. The **client** replaces `{user_na
 ## Check yourself
 
 <details>
-<summary>How do you list every brand a team can see, and why is it fast?</summary>
+<summary>How do you list every brand a team can see, and why is that cheap without an index on `teamIds`?</summary>
 
-`brands.find({ teamIds: teamId })`. `teamIds` has a multikey index, so the lookup reads only the matching index entries.
+`brands.find({ companyId, teamIds: teamId })`. `{companyId, name}` narrows it to one company's brands, a handful of documents, and the array test runs on those.
 </details>
 
 <details>
