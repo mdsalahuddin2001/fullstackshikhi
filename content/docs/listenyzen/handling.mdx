@@ -30,22 +30,22 @@ export interface IQueryHandling extends Document {
   queryId: Types.ObjectId;
   platform: ChannelPlatform;
   queryManagerId: Types.ObjectId;
-  // Membership at the start of their final stint (H14); absent when it wasn't known.
+  // Membership at the start of their final stint; absent when it wasn't known.
   teamId?: Types.ObjectId;
   departmentId?: Types.ObjectId;
-  // H2: their first reply, else the decision of a stint they wrapped up. Ranges count "handled" by it.
+  // Their first reply, else the decision of a stint they wrapped up. Ranges count "handled" by it.
   handledAt: Date;
   firstReplyAt?: Date;
-  // Their final stint (H1); open while `stintEndedAt` is unset.
+  // Their final stint; open while `stintEndedAt` is unset.
   stintStartedAt: Date;
   stintEndedAt?: Date;
   stintEndCause?: AssignmentCause;
-  // H13: the final stint's first response, business and wall clock; absent when there's no sample.
+  // The final stint's first response, business and wall clock; absent when there's no sample.
   firstResponseAt?: Date;
   firstResponseMs?: number;
   firstResponseWallMs?: number;
   outcome: HandlingOutcome;
-  // H11: when the outcome was decided; set only for `resolved` / `unresolved`.
+  // When the outcome was decided; set only for `resolved` / `unresolved`.
   decidedAt?: Date;
   // The query's revision the record was worked out from. A sync that read an older one can't
   // overwrite it (concurrent changes to the same query).
@@ -118,7 +118,7 @@ export const QueryHandlingModel: Model<IQueryHandling> = mongoose.model<IQueryHa
 
 /**
  * One turn of a query: a run of customer messages and the reply that ended it, credited to whoever
- * sent that reply (T1–T6), or still unanswered (T7: only `startedAt`). Stored for the same reason as
+ * sent that reply, or still unanswered (only `startedAt`). Stored for the same reason as
  * `QueryHandling`, and recomputed with it.
  */
 export interface IQueryTurn extends Document {
@@ -129,14 +129,14 @@ export interface IQueryTurn extends Document {
   platform: ChannelPlatform;
   // The turn's first customer message; with the query, it identifies the turn.
   startedAt: Date;
-  // Absent while unanswered (T7), and so are the response times.
+  // Absent while unanswered, and so are the response times.
   answeredAt?: Date;
   // The agent whose reply ended it; absent for a native page reply (the brand's figure only).
   answeredBy?: Types.ObjectId;
-  // T3: the customer's wait, turn start to the reply (the brand's figure).
+  // The customer's wait, turn start to the reply (the brand's figure).
   responseMs?: number;
   responseWallMs?: number;
-  // T5 / T6: set when a query manager holding the query answered: their part of the wait (only time
+  // Set when a query manager holding the query answered: their part of the wait (only time
   // they held it) and their membership then. Absent for an admin, owner or native reply.
   handlerResponseMs?: number;
   handlerResponseWallMs?: number;
@@ -169,7 +169,7 @@ const queryTurnSchema = new Schema<IQueryTurn>(
 
 // One record per turn; the sync upserts on it and finds a query's turns by its prefix.
 queryTurnSchema.index({ source: 1, queryId: 1, startedAt: 1 }, { unique: true });
-// Overview: turns by when they started, answered or not (T7, hinted). Covers the unanswered count.
+// Overview: turns by when they started, answered or not (hinted). Covers the unanswered count.
 queryTurnSchema.index({ brandId: 1, startedAt: 1, platform: 1, answeredAt: 1 });
 // Overview: answered turns by the day they were answered, with their wait (TURNS_BY_ANSWERED,
 // hinted, covering): the Team view's turn response time and turns answered.

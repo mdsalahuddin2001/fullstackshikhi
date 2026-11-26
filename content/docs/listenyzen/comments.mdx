@@ -18,6 +18,8 @@ import {
   wrapUpChangeSchema,
   slaStateSchema,
   statusChangeSchema,
+  SESSION_SENTIMENTS,
+  SESSION_STATUSES,
   SESSION_TYPES,
   SLA_DECISION_FIELDS,
   slaDecisionIndex,
@@ -38,13 +40,23 @@ export type CommentPlatform = (typeof COMMENT_PLATFORMS)[number];
 export const COMMENT_DIRECTIONS = ['incoming', 'outgoing'] as const;
 export type CommentDirection = (typeof COMMENT_DIRECTIONS)[number];
 
-// Client-facing sentiment/status values (kept identical to the client types to avoid mapping).
-export const COMMENT_SENTIMENTS = ['POSITIVE', 'NEUTRAL', 'NEGATIVE'] as const;
-export type CommentSentiment = (typeof COMMENT_SENTIMENTS)[number];
-
-// Mirrors the session status set (see conversation/schema): `pending` is the initial backlog state;
+// The session's sentiment and status sets, one list each: a root comment plays the
+// session, so it takes the same values (MIXED included). `pending` is the initial backlog state;
 // `unresolved` / `resolved` / `hold` are the wrap-up outcomes an agent picks in the resolve modal.
-export const COMMENT_STATUSES = ['pending', 'unresolved', 'resolved', 'hold'] as const;
+export const COMMENT_SENTIMENTS = SESSION_SENTIMENTS;
+export type CommentSentiment = (typeof COMMENT_SENTIMENTS)[number];
+export const COMMENT_STATUSES = SESSION_STATUSES;
+
+/**
+ * The filter for a thread root. `null` matches a missing field as well as an explicit null, and —
+ * unlike `{$exists: false}` — is allowed in a partialFilterExpression, so the list indexes below can
+ * hold roots only. Every root read must spread this (not `$exists: false`, which the planner can't
+ * match to those indexes). The schema's setter keeps a reply from ever storing an explicit null, so
+ * a reply never lands in a root index.
+ */
+export const THREAD_ROOT = { parentCommentId: null } as const;
+/** A customer-written thread root: the thing that plays the session on the comment side. */
+export const CUSTOMER_THREAD_ROOT = { direction: 'incoming', ...THREAD_ROOT } as const;
 export type CommentStatus = (typeof COMMENT_STATUSES)[number];
 
 // A tag an agent has applied to a comment, as it reads back after `.populate('tags', 'name')`.
@@ -97,6 +109,9 @@ export interface IComment extends Document {
   text: string;
   // A single attachment on the comment, when the webhook delivered one for free (photo/video URL).
   attachmentUrl?: string;
+  // Our copy of a customer's photo / video: Meta's link expires. `attachmentUrl` then
+  // points at our copy.
+  attachmentStorageKey?: string;
   attachmentType?: 'image' | 'video';
   status: CommentStatus;
   // Unset until the ML pipeline or an agent assigns one — no NEUTRAL default.
@@ -132,7 +147,7 @@ export interface IComment extends Document {
   // Set while the root is `resolved`, cleared on any other status.
   resolvedAt?: Date;
   // On a root: who last changed its status and when, and every status change (the same log as a
-  // session's, read by the resolution clock: docs/resolution-time-rules.md, R5, R6, R13). The log is
+  // session's, read by the resolution clock: see docs/resolution-time-rules.md). The log is
   // left out of reads unless selected, hence optional.
   statusChangedBy?: Types.ObjectId;
   statusChangedAt?: Date;
@@ -155,18 +170,23 @@ const commentSchema = new Schema<IComment>({
   pageId: { type: String, required: true },
   platformPostId: { type: String, required: true },
   permalinkUrl: { type: String },
-  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true, index: true },
-  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true, index: true },
+  // Not indexed alone: the compound indexes below lead with brandId; companyId is never
+  // the only narrowing field (work by assignee goes through ASSIGNED_COMMENTS).
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
+  companyId: { type: Schema.Types.ObjectId, ref: 'Company', required: true },
   platform: { type: String, enum: [...COMMENT_PLATFORMS], required: true },
   direction: { type: String, enum: [...COMMENT_DIRECTIONS], required: true },
   commentId: { type: String },
-  parentCommentId: { type: String },
+  // A root has no parent. Never an explicit null: the root indexes are partial on
+  // `parentCommentId: null`, which an explicit null would also match (see THREAD_ROOT).
+  parentCommentId: { type: String, set: (value: unknown) => value ?? undefined },
   authorId: { type: String, required: true },
   authorName: { type: String, default: '' },
   authorAvatarUrl: { type: String },
   senderUserId: { type: Schema.Types.ObjectId, ref: 'User' },
   text: { type: String, default: '' },
   attachmentUrl: { type: String },
+  attachmentStorageKey: { type: String },
   attachmentType: { type: String, enum: ['image', 'video'] },
   status: { type: String, enum: [...COMMENT_STATUSES], default: 'pending' },
   // No default — a comment carries no sentiment until the ML pipeline or an agent sets one.
@@ -221,15 +241,6 @@ commentSchema.index({ brandId: 1, platformPostId: 1, parentCommentId: 1, comment
 commentSchema.index({ brandId: 1, platform: 1, commentedAt: 1 });
 // Overview SLA counts: a brand's threads by status, and resolved ones by resolution date.
 commentSchema.index({ brandId: 1, status: 1, resolvedAt: 1 });
-// Resolved customer threads by resolution date and platform, answered from the index alone (Team
-// Performance's queries closed). Reads match `parentCommentId: null`, which this filter implies;
-// `$exists: false` doesn't, so it can't use the index.
-commentSchema.index(
-  { brandId: 1, resolvedAt: 1, platform: 1 },
-  {
-    partialFilterExpression: { status: 'resolved', direction: 'incoming', parentCommentId: null },
-  }
-);
 // The hold log: threads ever put on hold, by when their status changed (HELD_BY_CHANGE, hinted).
 // Partial, so only held threads are indexed: the read touches held queries, not every query.
 commentSchema.index(
@@ -243,31 +254,43 @@ commentSchema.index(
 );
 // Overview SLA compliance, as on sessions (customer roots only: replies carry no `sla`).
 for (const field of SLA_DECISION_FIELDS) commentSchema.index(...slaDecisionIndex(field));
-// Brand comment list: root comments only, newest thread activity first.
-commentSchema.index({ brandId: 1, lastActivityAt: -1, _id: -1 });
-// The same list narrowed by assignee ("Assigned to me"), newest first — sessions and conversations
-// carry the same index. Without it every such page walks the brand's whole
+// Threads held by, or pooled on, one assignee: releasing a deactivated user's open work and the
+// department-delete check. Partial, so only assigned comments are indexed.
+export const ASSIGNED_COMMENTS = { 'assignee.id': 1 } as const;
+commentSchema.index(ASSIGNED_COMMENTS, {
+  partialFilterExpression: { 'assignee.id': { $exists: true } },
+});
+// Brand comment list: root comments only, newest thread activity first. Every list index below is
+// partial on THREAD_ROOT: the list reads roots only (replies load with the thread), so a reply in
+// these indexes was a document fetched and discarded for every page it sorted above, and seven
+// index writes per reply nothing read through. One viral post's replies, all newer than the next
+// page of roots, cost a page that many fetches. Partial, the planner seeks straight to roots, and
+// the reads must match `parentCommentId: null` (THREAD_ROOT) to be allowed to use them.
+const ROOT_LIST = { partialFilterExpression: THREAD_ROOT };
+commentSchema.index({ brandId: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
+// The same list narrowed by assignee ("Assigned to me"), newest first — conversations carry the
+// same index. Without it every such page walks the brand's whole
 // `{brandId, lastActivityAt}` index and fetches documents to test the assignee. Measured on
 // 400 comments with a quarter of them assigned: 82 documents examined for a 21-row page, and the
 // amplification is 1/(their share of the brand's comments) — an agent holding 1% of a busy brand
 // would fetch ~2,100 documents for one page, growing with the brand rather than with their queue.
 // With this index: 21 examined for 21 returned, and a SORT_MERGE across the $in instead.
 //
-// Partial so only assigned comments are indexed (most are not), and matched on the assignee id
+// Partial so only assigned roots are indexed (most are not), and matched on the assignee id
 // alone, which works for both kinds because user and department ids are globally unique.
 commentSchema.index(
   { brandId: 1, 'assignee.id': 1, lastActivityAt: -1, _id: -1 },
-  { partialFilterExpression: { 'assignee.id': { $exists: true } } }
+  { partialFilterExpression: { 'assignee.id': { $exists: true }, ...THREAD_ROOT } }
 );
 // The same list narrowed to one or more brand tags ("show me everything tagged complaint/billing").
 // Multikey on the tag ids; `lastActivityAt` keeps the sort covered so the filter doesn't force a
 // blocking in-memory sort of the matched threads.
-commentSchema.index({ brandId: 1, tags: 1, lastActivityAt: -1, _id: -1 });
+commentSchema.index({ brandId: 1, tags: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
 // The same list narrowed to a single post ("show me this post's threads") — the `postId` filter the
 // comments page sends when a post is picked. Same {brandId, field, sort} shape: without it the post
 // filter runs off the plain {brandId, lastActivityAt} index and fetches every thread in the brand to
 // test `platformPostId`, which is the whole brand's history for one viral post's worth of rows.
-commentSchema.index({ brandId: 1, platformPostId: 1, lastActivityAt: -1, _id: -1 });
+commentSchema.index({ brandId: 1, platformPostId: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
 // The same list narrowed by platform / status / sentiment — one index each, in {brandId, field, sort}
 // shape so the filter and the ordering both come from the index.
 //
@@ -278,16 +301,159 @@ commentSchema.index({ brandId: 1, platformPostId: 1, lastActivityAt: -1, _id: -1
 // them) never finished, because there was no page to fill and nothing to stop the scan. An empty result
 // is an ordinary thing for a UI to ask for — a brand with no Instagram traffic, a sentiment nobody has
 // used — so it can't be allowed to cost a collection scan.
-//
-// Not partial on `{parentCommentId: {$exists: false}}`, tempting as that is (only ~60% of comments are
-// roots): MongoDB rejects `$exists: false` in a partialFilterExpression — "Expression not supported in
-// partial index: $not". The root test therefore still costs a fetch, but only for the handful of
-// documents a page actually returns, which is bounded.
-commentSchema.index({ brandId: 1, platform: 1, lastActivityAt: -1, _id: -1 });
-commentSchema.index({ brandId: 1, status: 1, lastActivityAt: -1, _id: -1 });
-commentSchema.index({ brandId: 1, sentiment: 1, lastActivityAt: -1, _id: -1 });
+commentSchema.index({ brandId: 1, platform: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
+commentSchema.index({ brandId: 1, status: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
+commentSchema.index({ brandId: 1, sentiment: 1, lastActivityAt: -1, _id: -1 }, ROOT_LIST);
 
 export const CommentModel: Model<IComment> = mongoose.model<IComment>('Comment', commentSchema);
+```
+{/* /schema */}
+
+The second model, new in `6635ac6`, lives beside the comment service:
+
+{/* schema: server/src/modules/comment/reply-attempt.ts */}
+```ts title="server/src/modules/comment/reply-attempt.ts" lineNumbers
+import mongoose, { Document, Model, Schema, Types } from 'mongoose';
+import logger from '@/libraries/log/logger';
+import { isDuplicateKeyError } from '@/libraries/db';
+import {
+  ConflictError,
+  PlatformOutcomeUnknownError,
+  SendNotConfirmedError,
+} from '@/libraries/error-handling';
+import type { IComment } from './schema';
+
+/**
+ * The idempotency record of a comment reply posted from our platform.
+ *
+ * A reply is public, so a retry that posts it again is a visible duplicate. DM sends keep their
+ * idempotency key on the message row written before the platform call; a comment reply does not
+ * get a row first, because the page's own echo (the feed webhook) is the record of a posted reply
+ * and a `sending` comment would show in the thread meanwhile. Instead the key is claimed here
+ * before the Graph post, stamped with the platform's comment id right after it, and the stored
+ * reply is written last: a retry finds the claim and finishes from wherever the first attempt
+ * stopped, posting again only if nothing was ever posted.
+ *
+ * Rows expire after a week: a key outlives any retry an agent will make by hand.
+ */
+export interface ICommentReplyAttempt extends Document {
+  brandId: Types.ObjectId;
+  // Our id of the comment replied to (the route's `:id`), with the key unique under it.
+  repliedToId: Types.ObjectId;
+  clientKey: string;
+  // The platform's id of the posted reply; absent until the post is accepted.
+  platformCommentId?: string;
+  createdAt: Date;
+}
+
+const ATTEMPT_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+const commentReplyAttemptSchema = new Schema<ICommentReplyAttempt>({
+  brandId: { type: Schema.Types.ObjectId, ref: 'Brand', required: true },
+  repliedToId: { type: Schema.Types.ObjectId, ref: 'Comment', required: true },
+  clientKey: { type: String, required: true },
+  platformCommentId: { type: String },
+  createdAt: { type: Date, default: (): Date => new Date() },
+});
+
+// The claim: one post per key under a comment.
+commentReplyAttemptSchema.index({ repliedToId: 1, clientKey: 1 }, { unique: true });
+commentReplyAttemptSchema.index({ createdAt: 1 }, { expireAfterSeconds: ATTEMPT_TTL_SECONDS });
+
+export const CommentReplyAttemptModel: Model<ICommentReplyAttempt> =
+  mongoose.model<ICommentReplyAttempt>('CommentReplyAttempt', commentReplyAttemptSchema);
+
+const comingFrom = 'module/comment/reply-attempt.ts';
+
+export interface PostReplyOnceInput {
+  brandId: Types.ObjectId;
+  repliedToId: Types.ObjectId;
+  clientKey: string;
+  /** The Graph post; called at most once per key. */
+  post: () => Promise<{ commentId: string }>;
+  /** Store the posted reply (`recordOutgoingComment`: idempotent by the platform's comment id). */
+  record: (platformCommentId: string) => Promise<IComment | null>;
+}
+
+/**
+ * Post a reply exactly once per key, and store it however many times it takes.
+ *
+ * - First call: claim, post, stamp the platform id, record.
+ * - Same key again after a rejection: the claim was released, so it posts again (the agent kept
+ *   the draft and the toast said why).
+ * - Same key again after the store failed: the claim carries the platform id, so only the record
+ *   step runs (and returns the echo's row if the webhook stored it meanwhile).
+ * - Same key while the first call is still running, or after it died between the post and the
+ *   stamp: 409, since nothing here can tell whether the reply went out. The echo stores it if it
+ *   did; the agent checks the thread before sending again.
+ */
+export const postReplyOnce = async (input: PostReplyOnceInput): Promise<IComment | null> => {
+  const { brandId, repliedToId, clientKey } = input;
+  let claim: ICommentReplyAttempt;
+  try {
+    claim = await CommentReplyAttemptModel.create({ brandId, repliedToId, clientKey });
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    const earlier = await CommentReplyAttemptModel.findOne({ repliedToId, clientKey });
+    if (earlier?.platformCommentId) {
+      logger.info('postReplyOnce(): key already posted, storing the reply only', {
+        repliedToId: String(repliedToId),
+        clientKey,
+        platformCommentId: earlier.platformCommentId,
+      });
+      return input.record(earlier.platformCommentId);
+    }
+    throw new ConflictError(
+      'This reply is still being posted, or its first attempt was interrupted. Check the thread before sending it again.',
+      comingFrom
+    );
+  }
+
+  let posted: { commentId: string };
+  try {
+    posted = await input.post();
+  } catch (error) {
+    // Graph gave no usable answer: the reply may be public already. The claim stays, so a retry
+    // gets the 409 above instead of posting a duplicate; if it went out, the page's feed webhook
+    // stores it.
+    if (error instanceof PlatformOutcomeUnknownError) {
+      logger.warn('postReplyOnce(): post outcome unknown, claim kept', {
+        repliedToId: String(repliedToId),
+        clientKey,
+        error,
+      });
+      throw new SendNotConfirmedError(
+        "Couldn't confirm the reply was posted: it may be on the post already, so it won't be " +
+          'posted again. Check the thread before replying again.',
+        comingFrom
+      );
+    }
+    // A refusal: nothing went out, and the key is free for the agent's next try. Best effort: a
+    // claim left behind only costs that key a 409 until it expires.
+    await CommentReplyAttemptModel.deleteOne({ _id: claim._id }).catch((cleanupError: unknown) =>
+      logger.error('postReplyOnce(): could not release the claim', {
+        clientKey,
+        error: cleanupError,
+      })
+    );
+    throw error;
+  }
+
+  // Stamped before the store so a store failure can be finished off the claim. If the stamp itself
+  // fails the reply is still recorded below; only a retry of this key is then refused (409).
+  await CommentReplyAttemptModel.updateOne(
+    { _id: claim._id },
+    { $set: { platformCommentId: posted.commentId } }
+  ).catch((stampError: unknown) =>
+    logger.error('postReplyOnce(): could not stamp the claim with the posted id', {
+      clientKey,
+      platformCommentId: posted.commentId,
+      error: stampError,
+    })
+  );
+
+  return input.record(posted.commentId);
+};
 ```
 {/* /schema */}
 
@@ -305,6 +471,7 @@ erDiagram
     Comment ||--o{ Comment : "parentCommentId = parent's commentId"
     User |o--o{ Comment : "senderUserId (our replies)"
     BrandTag }o--o{ Comment : "tags[]"
+    Comment ||--o{ CommentReplyAttempt : "repliedToId"
     Comment {
         ObjectId _id PK
         string commentId UK "platform id, sparse"
@@ -357,7 +524,7 @@ A thread is rebuilt on read with the index `{brandId, platformPostId, parentComm
 | Items in it | Message (`sessionId`) | Replies (`parentCommentId`) |
 | Status / assignee / logs | ✓ | ✓ same sub-schemas |
 | SLA state | `sla` with seen counters | `sla` without them; `slaRevision` guards writes instead |
-| Sentiment | default `NEUTRAL`, includes `MIXED` | **no default**, no `MIXED` |
+| Sentiment | default `NEUTRAL` | **no default**; the same four values, `MIXED` included (one shared list since `6635ac6`) |
 | Extra | `sequence`, counters | `topicTags` (ML strings), `isHidden`, `likedByPage`, `reactions` count |
 | Platforms | facebook, instagram, whatsapp | facebook, instagram |
 
@@ -428,6 +595,46 @@ Since revision `18e6d95`, roots that were ever put on hold are indexed by `{bran
 ### Why so many indexes?
 
 The comments list filters by one field at a time and always sorts by `lastActivityAt`. Without a matching `{brandId, field, lastActivityAt: -1, _id: -1}` index, MongoDB walks the brand's whole list and tests every document. The schema comments record the measurement: on 10M comments, filtering for a platform with **no** matches never finished. So each filter gets its own index: assignee, tags, post, platform, status and sentiment.
+
+**Since `6635ac6` every list index is partial on thread roots** (`THREAD_ROOT = { parentCommentId: null }`). The list shows roots only; replies load with their thread. Before, every reply sat in seven list indexes it was never read through. On a viral post its replies, all newer than the next page of roots, were fetched and thrown away on every page.
+
+```mermaid
+flowchart LR
+    W["comment written"] --> R{"parentCommentId?"}
+    R -->|"absent → a root"| I["enters the 7 list indexes<br/>(lastActivityAt, assignee, tags, post,<br/>platform, status, sentiment)"]
+    R -->|"set → a reply"| X["skips them"]
+```
+
+Two details make that work:
+
+- MongoDB **rejects** `{$exists: false}` in a partial filter, but `{parentCommentId: null}` is allowed, and `null` matches a missing field too. Every root read must use `THREAD_ROOT` so the planner can match the partial indexes.
+- A reply must never store an **explicit** `null` parent, or it would land in the root indexes. The schema's setter (`value ?? undefined`) turns `null` into "absent".
+
+## CommentReplyAttempt
+
+<ModelFields model="CommentReplyAttempt" />
+
+A comment reply is **public**, so a retried post that goes out twice is a visible duplicate. DM sends guard against that with a `sending` row ([Messaging](/docs/listenyzen/messaging#sending-exactly-once-clientkey-and-sending)). A comment can't do the same, because a half-sent comment would show in the thread. So the idempotency key is **claimed in its own collection** before the Graph post:
+
+```mermaid
+sequenceDiagram
+    participant API
+    participant A as commentreplyattempts
+    participant G as Graph API
+    participant C as comments
+    API->>A: insert {repliedToId, clientKey}  (unique: the claim)
+    alt key already claimed, with platformCommentId
+        API->>C: only store the reply (the post already happened)
+    else key claimed, no platformCommentId yet
+        API-->>API: 409: can't tell whether it went out
+    end
+    API->>G: post the reply
+    G-->>API: comment id
+    API->>A: set platformCommentId
+    API->>C: store the reply (idempotent by commentId)
+```
+
+If the platform refuses the post, the claim is released, so the agent can try again. Rows expire after **7 days** (TTL on `createdAt`), long after any retry an agent will make.
 
 ## Check yourself
 
